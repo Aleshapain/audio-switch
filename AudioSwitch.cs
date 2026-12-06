@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using Microsoft.VisualBasic.FileIO;
 
 internal sealed class AudioItem
@@ -20,14 +21,67 @@ internal sealed class AudioItem
 
 internal sealed class AppEntry
 {
-    public string Name, Path, Output;
+    public string Name, Path, Output, OutputId;
     public readonly HashSet<int> Processes = new HashSet<int>();
 }
 
 internal sealed class AudioSnapshot
 {
     public List<AppEntry> Apps;
+    public List<AudioItem> Outputs;
     public AudioItem Headphones, Speakers;
+
+    public AudioSnapshot WithPreferences(OutputPreferences preferences)
+    {
+        return new AudioSnapshot {
+            Apps = Apps, Outputs = Outputs,
+            Headphones = preferences.Resolve(Outputs, true),
+            Speakers = preferences.Resolve(Outputs, false)
+        };
+    }
+}
+
+internal sealed class OutputPreferences
+{
+    private const string RegistryPath = @"Software\AudioSwitch";
+    private const string ValueName = "OutputDevices";
+    public readonly string HeadphonesId, SpeakersId;
+
+    public OutputPreferences(string headphonesId, string speakersId)
+    {
+        HeadphonesId = headphonesId;
+        SpeakersId = speakersId;
+    }
+
+    public static OutputPreferences Load()
+    {
+        using (var key = Registry.CurrentUser.OpenSubKey(RegistryPath))
+        {
+            var value = key == null ? null : key.GetValue(ValueName) as string;
+            var ids = value == null ? null : value.Split('|');
+            return ids != null && ids.Length == 2
+                ? new OutputPreferences(ids[0], ids[1])
+                : new OutputPreferences(null, null);
+        }
+    }
+
+    public void Save()
+    {
+        using (var key = Registry.CurrentUser.CreateSubKey(RegistryPath))
+            key.SetValue(ValueName, HeadphonesId + "|" + SpeakersId, RegistryValueKind.String);
+    }
+
+    public AudioItem Resolve(List<AudioItem> outputs, bool headphones)
+    {
+        string id = headphones ? HeadphonesId : SpeakersId;
+        if (id != null)
+            return outputs.FirstOrDefault(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+
+        string english = headphones ? "Headphone" : "Speaker";
+        string russian = headphones ? "Наушники" : "Динамики";
+        return outputs.FirstOrDefault(d => d.Name.StartsWith(english, StringComparison.OrdinalIgnoreCase) ||
+                                           d.Name.StartsWith(russian, StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 internal static class WindowsAudio
@@ -117,10 +171,12 @@ internal static class WindowsAudio
         Run("/SetAppDefault " + Quote(endpoint) + " all " + matched[0]);
     }
 
-    public static AudioSnapshot ReadSnapshot()
+    public static AudioSnapshot ReadSnapshot(OutputPreferences preferences = null)
     {
         var items = ReadItems();
-        var devices = items.Where(i => i.Type == "Device" && i.State == "Active").ToList();
+        var devices = items.Where(i => i.Type == "Device" && i.State == "Active" && i.Id.Length > 0)
+            .OrderBy(i => i.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(i => i.Device, StringComparer.CurrentCultureIgnoreCase).ToList();
         var apps = new Dictionary<string, AppEntry>(StringComparer.OrdinalIgnoreCase);
         var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "explorer", "ApplicationFrameHost", "svchost", "TextInputHost", "SearchHost", "StartMenuExperienceHost"
@@ -160,24 +216,25 @@ internal static class WindowsAudio
                 app.Processes.Add(audio.Pid);
                 if (audio.State == "Active")
                 {
-                    var device = devices.FirstOrDefault(d => d.Id == audio.Id);
+                    var device = devices.FirstOrDefault(d => string.Equals(d.Id, audio.Id, StringComparison.OrdinalIgnoreCase));
                     string output = device == null ? audio.Device : device.Name;
                     if (app.Output == null)
+                    {
                         app.Output = output;
-                    else if (app.Output != output)
+                        app.OutputId = audio.Id;
+                    }
+                    else if (!string.Equals(app.OutputId, audio.Id, StringComparison.OrdinalIgnoreCase))
+                    {
                         app.Output = "Несколько выходов";
+                        app.OutputId = null;
+                    }
                 }
             }
         }
         return new AudioSnapshot {
             Apps = apps.Values.OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList(),
-            Headphones = devices.FirstOrDefault(d => d.Device == "HyperX Virtual Surround Sound"),
-            Speakers = devices.FirstOrDefault(d => d.Device == "Realtek(R) Audio" &&
-                d.Id.Equals("{0.0.0.00000000}.{27c5a442-d880-4d9f-b050-8b5e37afa20a}", StringComparison.OrdinalIgnoreCase))
-                ?? devices.FirstOrDefault(d => d.Device == "Realtek(R) Audio" &&
-                    (d.Name.IndexOf("Динамики", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     d.Name.IndexOf("Speakers", StringComparison.OrdinalIgnoreCase) >= 0))
-        };
+            Outputs = devices
+        }.WithPreferences(preferences ?? OutputPreferences.Load());
     }
 
     private static AppEntry GetApp(Dictionary<string, AppEntry> apps, string path, string name)
@@ -280,6 +337,10 @@ internal sealed class SwitchPanel : Form
     private static readonly Font RowTitle = new Font("Segoe UI Semibold", 10);
     private static readonly Font RowDetail = new Font("Segoe UI", 8.5f);
     private readonly FlowLayoutPanel rows;
+    private readonly Panel appViewport;
+    private readonly TableLayoutPanel settingsView;
+    private readonly ComboBox headphonesChoice, speakersChoice;
+    private readonly Button saveSettings;
     private readonly Label status;
     private readonly NotifyIcon tray;
     private readonly Icon trayIcon;
@@ -291,7 +352,9 @@ internal sealed class SwitchPanel : Form
     private IntPtr mouseHook;
     private long lastOutsideClick = -1;
     private Point dockPosition;
-    private AudioSnapshot displayedSnapshot;
+    private AudioSnapshot displayedSnapshot, latestSnapshot;
+    private OutputPreferences preferences = OutputPreferences.Load();
+    private bool editingOutputs;
     private bool startHidden;
     private bool exiting, refreshing, switching, hotkey, refreshAgain;
 
@@ -338,10 +401,11 @@ internal sealed class SwitchPanel : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
 
         var heading = new TableLayoutPanel {
-            Dock = DockStyle.Fill, ColumnCount = 3, Margin = new Padding(0, 0, 0, 7)
+            Dock = DockStyle.Fill, ColumnCount = 4, Margin = new Padding(0, 0, 0, 7)
         };
         heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 39));
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 34));
         heading.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 34));
         heading.Controls.Add(new Label {
             Text = Text, Font = new Font("Segoe UI Semibold", 16),
@@ -351,28 +415,39 @@ internal sealed class SwitchPanel : Form
         var refresh = HeaderButton("\uE72C", "Обновить список");
         refresh.Click += (sender, args) => RefreshApps();
         heading.Controls.Add(refresh, 1, 0);
+        var settings = HeaderButton("\uE713", "Устройства вывода");
+        settings.Click += (sender, args) => { if (editingOutputs) CloseSettings(); else OpenSettings(); };
+        heading.Controls.Add(settings, 2, 0);
         var close = HeaderButton("\uE8BB", "Свернуть панель");
         close.Click += (sender, args) => HidePanel();
-        heading.Controls.Add(close, 2, 0);
+        heading.Controls.Add(close, 3, 0);
         layout.Controls.Add(heading, 0, 0);
         rows = new AppListPanel {
             FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true,
             Margin = Padding.Empty
         };
         rows.SizeChanged += (sender, args) => ResizeRows();
-        var viewport = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        appViewport = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         var clip = new Panel();
         clip.Controls.Add(rows);
         var scrollbar = new ScrollIndicator(rows, Page);
-        viewport.Controls.Add(clip);
-        viewport.Controls.Add(scrollbar);
-        viewport.SizeChanged += (sender, args) => {
+        appViewport.Controls.Add(clip);
+        appViewport.Controls.Add(scrollbar);
+        appViewport.SizeChanged += (sender, args) => {
             int width = SystemInformation.VerticalScrollBarWidth;
-            clip.Bounds = new Rectangle(0, 0, Math.Max(0, viewport.ClientSize.Width - width), viewport.ClientSize.Height);
-            rows.Size = viewport.ClientSize;
-            scrollbar.Bounds = new Rectangle(viewport.ClientSize.Width - width, 0, width, viewport.ClientSize.Height);
+            clip.Bounds = new Rectangle(0, 0, Math.Max(0, appViewport.ClientSize.Width - width), appViewport.ClientSize.Height);
+            rows.Size = appViewport.ClientSize;
+            scrollbar.Bounds = new Rectangle(appViewport.ClientSize.Width - width, 0, width, appViewport.ClientSize.Height);
         };
-        layout.Controls.Add(viewport, 0, 1);
+        var body = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        headphonesChoice = DevicePicker("Наушники");
+        speakersChoice = DevicePicker("Колонки");
+        saveSettings = Button("Сохранить", Accent, AccentInk);
+        saveSettings.Click += (sender, args) => SaveSettings();
+        settingsView = BuildSettingsView();
+        body.Controls.Add(appViewport);
+        body.Controls.Add(settingsView);
+        layout.Controls.Add(body, 0, 1);
         status = Caption("Загружаю список приложений…");
         status.Font = new Font("Segoe UI", 9);
         status.AutoEllipsis = false;
@@ -493,6 +568,163 @@ internal sealed class SwitchPanel : Form
         button.AccessibleName = name;
         hints.SetToolTip(button, name);
         return button;
+    }
+
+    private sealed class DeviceChoice
+    {
+        public readonly string Id;
+        private readonly string label;
+
+        public DeviceChoice(string id, string label)
+        {
+            Id = id;
+            this.label = label;
+        }
+
+        public override string ToString() { return label; }
+    }
+
+    private ComboBox DevicePicker(string name)
+    {
+        var picker = new ComboBox {
+            AccessibleName = name, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 0),
+            DropDownStyle = ComboBoxStyle.DropDownList, DrawMode = DrawMode.OwnerDrawFixed,
+            FlatStyle = FlatStyle.Flat, BackColor = Tile, ForeColor = Ink,
+            ItemHeight = 24, IntegralHeight = false, DropDownHeight = 132
+        };
+        picker.DrawItem += (sender, args) => {
+            bool selected = (args.State & DrawItemState.Selected) != 0;
+            bool inField = (args.State & DrawItemState.ComboBoxEdit) != 0;
+            using (var fill = new SolidBrush(selected && !inField ? Border : Tile))
+                args.Graphics.FillRectangle(fill, args.Bounds);
+            if (args.Index >= 0)
+            {
+                var bounds = args.Bounds;
+                bounds.Inflate(-7, 0);
+                TextRenderer.DrawText(args.Graphics, picker.Items[args.Index].ToString(), picker.Font, bounds,
+                    Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                         TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+            if (inField) args.DrawFocusRectangle();
+        };
+        return picker;
+    }
+
+    private TableLayoutPanel BuildSettingsView()
+    {
+        var view = new TableLayoutPanel {
+            Dock = DockStyle.Fill, BackColor = Card, Padding = new Padding(16, 11, 16, 11),
+            Margin = Padding.Empty, ColumnCount = 1, RowCount = 7, Visible = false
+        };
+        view.SizeChanged += (sender, args) => RoundControl(view, 8);
+        view.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foreach (int height in new[] { 36, 27, 38, 27, 38 })
+            view.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        view.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        view.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        var title = Caption("Устройства вывода");
+        title.Font = new Font("Segoe UI Semibold", 13);
+        title.ForeColor = Ink;
+        view.Controls.Add(title, 0, 0);
+        view.Controls.Add(Caption("Наушники"), 0, 1);
+        view.Controls.Add(headphonesChoice, 0, 2);
+        view.Controls.Add(Caption("Колонки"), 0, 3);
+        view.Controls.Add(speakersChoice, 0, 4);
+
+        var actions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, Margin = Padding.Empty };
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112));
+        var back = Button("Назад", Tile, Ink);
+        back.Click += (sender, args) => CloseSettings();
+        actions.Controls.Add(back, 1, 0);
+        actions.Controls.Add(saveSettings, 2, 0);
+        view.Controls.Add(actions, 0, 6);
+        return view;
+    }
+
+    private void OpenSettings()
+    {
+        editingOutputs = true;
+        appViewport.Hide();
+        settingsView.Show();
+        settingsView.BringToFront();
+        headphonesChoice.Items.Clear();
+        speakersChoice.Items.Clear();
+        saveSettings.Enabled = latestSnapshot != null;
+        if (latestSnapshot != null) UpdateDeviceChoices(latestSnapshot);
+        RefreshApps(latestSnapshot == null);
+    }
+
+    private static string ChosenId(ComboBox picker, string fallback)
+    {
+        var choice = picker.SelectedItem as DeviceChoice;
+        return choice == null ? fallback : choice.Id;
+    }
+
+    private static void FillPicker(ComboBox picker, List<AudioItem> outputs, string selectedId)
+    {
+        picker.BeginUpdate();
+        try
+        {
+            picker.Items.Clear();
+            picker.Items.Add(new DeviceChoice("", "Не выбрано"));
+            int selected = 0;
+            foreach (var device in outputs)
+            {
+                string label = string.IsNullOrWhiteSpace(device.Device) || device.Device == device.Name
+                    ? device.Name : device.Name + " · " + device.Device;
+                if (string.Equals(device.Id, selectedId, StringComparison.OrdinalIgnoreCase))
+                    selected = picker.Items.Count;
+                picker.Items.Add(new DeviceChoice(device.Id, label));
+            }
+            if (selected == 0 && !string.IsNullOrEmpty(selectedId))
+            {
+                selected = picker.Items.Count;
+                picker.Items.Add(new DeviceChoice(selectedId, "Устройство недоступно"));
+            }
+            picker.SelectedIndex = selected;
+        }
+        finally { picker.EndUpdate(); }
+    }
+
+    private void UpdateDeviceChoices(AudioSnapshot snapshot)
+    {
+        string headphonesId = preferences.HeadphonesId ?? (snapshot.Headphones == null ? "" : snapshot.Headphones.Id);
+        string speakersId = preferences.SpeakersId ?? (snapshot.Speakers == null ? "" : snapshot.Speakers.Id);
+        if (!headphonesChoice.DroppedDown)
+            FillPicker(headphonesChoice, snapshot.Outputs, ChosenId(headphonesChoice, headphonesId));
+        if (!speakersChoice.DroppedDown)
+            FillPicker(speakersChoice, snapshot.Outputs, ChosenId(speakersChoice, speakersId));
+        saveSettings.Enabled = true;
+        status.Text = snapshot.Outputs.Count == 0 ? "Windows пока не видит устройства вывода." : "";
+    }
+
+    private void SaveSettings()
+    {
+        string headphones = ChosenId(headphonesChoice, "");
+        string speakers = ChosenId(speakersChoice, "");
+        if (headphones.Length > 0 && string.Equals(headphones, speakers, StringComparison.OrdinalIgnoreCase))
+        {
+            status.Text = "Выбери разные устройства для наушников и колонок.";
+            return;
+        }
+
+        var chosen = new OutputPreferences(headphones, speakers);
+        try { chosen.Save(); }
+        catch (Exception error) { status.Text = "Не удалось сохранить выбор. " + error.Message; return; }
+        preferences = chosen;
+        latestSnapshot = latestSnapshot.WithPreferences(chosen);
+        DisplayApps(latestSnapshot);
+        CloseSettings();
+    }
+
+    private void CloseSettings()
+    {
+        editingOutputs = false;
+        settingsView.Hide();
+        appViewport.Show();
+        if (latestSnapshot != null) UpdatePanelStatus(latestSnapshot);
     }
 
     protected override void SetVisibleCore(bool value)
@@ -649,7 +881,7 @@ internal sealed class SwitchPanel : Form
             SameDevice(first.Headphones, second.Headphones) && SameDevice(first.Speakers, second.Speakers) &&
             first.Apps.Count == second.Apps.Count &&
             first.Apps.Zip(second.Apps, (a, b) => a.Path == b.Path && a.Name == b.Name &&
-                a.Output == b.Output && a.Processes.SetEquals(b.Processes)).All(same => same);
+                a.Output == b.Output && a.OutputId == b.OutputId && a.Processes.SetEquals(b.Processes)).All(same => same);
     }
 
     private void DisplayApps(AudioSnapshot snapshot)
@@ -670,7 +902,16 @@ internal sealed class SwitchPanel : Form
         }
         finally { rows.ResumeLayout(); }
         rows.AutoScrollPosition = new Point(-scrollOffset.X, -scrollOffset.Y);
-        rows.Parent.Parent.Invalidate(true);
+        appViewport.Invalidate(true);
+    }
+
+    private void UpdatePanelStatus(AudioSnapshot snapshot)
+    {
+        if (snapshot.Headphones == null || snapshot.Speakers == null)
+            status.Text = "Выход не выбран или недоступен. Проверь настройки ⚙";
+        else
+            status.Text = hotkey ? "Ctrl+Alt+A · открыть панель из любого приложения"
+                                : "Горячая клавиша занята. Панель доступна в трее.";
     }
 
     private async void RefreshApps(bool showLoading = true)
@@ -678,19 +919,16 @@ internal sealed class SwitchPanel : Form
         if (refreshing) { refreshAgain = true; return; }
         refreshing = true;
         if (showLoading)
-            status.Text = "Загружаю список приложений…";
+            status.Text = editingOutputs ? "Загружаю устройства вывода…" : "Загружаю список приложений…";
         try
         {
-            var snapshot = await Task.Run(() => WindowsAudio.ReadSnapshot());
+            var requested = preferences;
+            var snapshot = await Task.Run(() => WindowsAudio.ReadSnapshot(requested));
             if (exiting) return;
-            if (!slide.Enabled) DisplayApps(snapshot);
-
-            var missing = new List<string>();
-            if (snapshot.Headphones == null) missing.Add("HyperX");
-            if (snapshot.Speakers == null) missing.Add("Realtek");
-            status.Text = missing.Count == 0
-                ? (hotkey ? "Ctrl+Alt+A · открыть панель из любого приложения" : "Горячая клавиша занята. Панель доступна в трее.")
-                : "Windows не видит выход: " + string.Join(", ", missing);
+            latestSnapshot = requested == preferences ? snapshot : snapshot.WithPreferences(preferences);
+            if (!slide.Enabled) DisplayApps(latestSnapshot);
+            if (editingOutputs) UpdateDeviceChoices(latestSnapshot);
+            else UpdatePanelStatus(latestSnapshot);
         }
         catch (Exception error) { if (!exiting) status.Text = error.Message; }
         finally
@@ -747,36 +985,37 @@ internal sealed class SwitchPanel : Form
                 hints.SetToolTip(current, null);
             }
         };
-        var headphones = AddOutput(row, 2, "Наушники", snapshot.Headphones, app, current);
-        var speakers = AddOutput(row, 3, "Колонки", snapshot.Speakers, app, current);
+        AddOutput(row, 2, "Наушники", snapshot.Headphones, app, current);
+        AddOutput(row, 3, "Колонки", snapshot.Speakers, app, current);
         current.TextChanged += (sender, args) => {
             hints.SetToolTip(current, current.Text);
-            PaintOutput(headphones, snapshot.Headphones, current.Text);
-            PaintOutput(speakers, snapshot.Speakers, current.Text);
         };
         return row;
     }
 
-    private static void PaintOutput(Button button, AudioItem endpoint, string current)
+    private static void PaintOutput(Button button, AudioItem endpoint, string currentId)
     {
-        bool selected = endpoint != null && endpoint.Name == current;
+        bool selected = endpoint != null && string.Equals(endpoint.Id, currentId, StringComparison.OrdinalIgnoreCase);
         button.BackColor = selected ? Accent : Tile;
         button.ForeColor = selected ? AccentInk : Ink;
         button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(button.BackColor, 0.13f);
     }
 
-    private Button AddOutput(TableLayoutPanel row, int column, string name, AudioItem endpoint,
-                             AppEntry app, Label current)
+    private void AddOutput(TableLayoutPanel row, int column, string name, AudioItem endpoint,
+                           AppEntry app, Label current)
     {
         var button = Button(name, Tile, Ink);
         button.Font = RowDetail;
         button.Margin = new Padding(3, 7, 3, 7);
         button.AccessibleName = app.Name + " — " + name;
         button.Enabled = endpoint != null;
-        PaintOutput(button, endpoint, app.Output);
+        button.Tag = endpoint;
+        PaintOutput(button, endpoint, app.OutputId);
         row.Controls.Add(button, column, 0);
         row.SetRowSpan(button, 2);
         if (endpoint != null)
+        {
+            hints.SetToolTip(button, endpoint.Name + " · " + endpoint.Device);
             button.Click += async (sender, args) =>
             {
                 if (switching) return;
@@ -789,11 +1028,15 @@ internal sealed class SwitchPanel : Form
                     var active = await Task.Run(() => WindowsAudio.ReadItems().Where(i => i.Type == "Application" &&
                         i.State == "Active" && string.Equals(i.Path, app.Path, StringComparison.OrdinalIgnoreCase)).ToList());
                     if (exiting) return;
-                    bool observed = active.Count > 0 && active.All(i => i.Id == endpoint.Id);
+                    bool observed = active.Count > 0 &&
+                        active.All(i => string.Equals(i.Id, endpoint.Id, StringComparison.OrdinalIgnoreCase));
                     if (!current.IsDisposed && observed)
                     {
                         app.Output = endpoint.Name;
+                        app.OutputId = endpoint.Id;
                         current.Text = app.Output;
+                        foreach (var outputButton in row.Controls.OfType<Button>())
+                            PaintOutput(outputButton, outputButton.Tag as AudioItem, app.OutputId);
                     }
                     status.Text = observed ? app.Name + " → " + name : app.Name + " → " + name +
                         ". Если звук остался на старом выходе, перезапусти приложение.";
@@ -805,7 +1048,7 @@ internal sealed class SwitchPanel : Form
                     if (!button.IsDisposed) button.Enabled = true;
                 }
             };
-        return button;
+        }
     }
 
     [STAThread]
